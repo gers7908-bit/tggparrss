@@ -9,6 +9,7 @@ from telethon import TelegramClient
 
 import config
 from analyzer import PriceAnalyzer
+from bot_ui import ControlBot
 from database import PriceDatabase
 from notifier import NotificationSender
 from parser import GiftOffer, MarketParser
@@ -44,8 +45,20 @@ class BotController:
             int(config.API_ID),
             config.API_HASH,
         )
+        self.control_bot: Optional[ControlBot] = None
+        notify_client = self.client
+        if config.BOT_TOKEN and config.BOT_TOKEN != "твой_bot_token":
+            self.control_bot = ControlBot(
+                bot_token=config.BOT_TOKEN,
+                api_id=int(config.API_ID),
+                api_hash=config.API_HASH,
+                analyzer=self.analyzer,
+                owner_id=config.USER_ID,
+            )
+            notify_client = self.control_bot.client
+
         self.notifier = NotificationSender(
-            client=self.client,
+            client=notify_client,
             database=self.database,
             user_id=config.USER_ID,
             rate_limit_seconds=config.RATE_LIMIT_SECONDS,
@@ -104,14 +117,20 @@ class BotController:
     async def _official_market_loop(self) -> None:
         """Периодически опрашивает официальный маркет подарков Telegram."""
         while not self._stop_event.is_set():
-            if self.client.is_connected():
+            paused = self.control_bot.is_paused if self.control_bot else False
+            if self.client.is_connected() and not paused:
                 try:
                     await self.parser.poll_official_market()
                 except Exception:
                     logger.exception("Ошибка в цикле опроса официального маркета.")
+            interval = (
+                self.control_bot.poll_interval
+                if self.control_bot
+                else config.MARKET_POLL_INTERVAL
+            )
             try:
                 await asyncio.wait_for(
-                    self._stop_event.wait(), timeout=config.MARKET_POLL_INTERVAL
+                    self._stop_event.wait(), timeout=interval
                 )
             except asyncio.TimeoutError:
                 continue
@@ -124,6 +143,8 @@ class BotController:
     async def run(self) -> None:
         """Запускает бота в бесконечном цикле с автоматическим переподключением."""
         self.parser.register_handlers()
+        if self.control_bot is not None:
+            await self.control_bot.start()
         self._maintenance_task = asyncio.create_task(self._periodic_maintenance())
         self._market_poll_task = asyncio.create_task(self._official_market_loop())
 
@@ -166,6 +187,9 @@ class BotController:
             if task is not None and not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+
+        if self.control_bot is not None:
+            await self.control_bot.disconnect()
 
         if self.client.is_connected():
             await self.client.disconnect()
