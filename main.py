@@ -58,6 +58,7 @@ class BotController:
         )
         self._stop_event = asyncio.Event()
         self._maintenance_task: Optional[asyncio.Task[None]] = None
+        self._market_poll_task: Optional[asyncio.Task[None]] = None
 
     async def handle_offer(self, offer: GiftOffer) -> None:
         """Обрабатывает новое предложение: сохраняет цену, считает скидку и шлёт уведомление."""
@@ -100,6 +101,21 @@ class BotController:
             except asyncio.TimeoutError:
                 continue
 
+    async def _official_market_loop(self) -> None:
+        """Периодически опрашивает официальный маркет подарков Telegram."""
+        while not self._stop_event.is_set():
+            if self.client.is_connected():
+                try:
+                    await self.parser.poll_official_market()
+                except Exception:
+                    logger.exception("Ошибка в цикле опроса официального маркета.")
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(), timeout=config.MARKET_POLL_INTERVAL
+                )
+            except asyncio.TimeoutError:
+                continue
+
     def request_shutdown(self) -> None:
         """Сигнализирует о корректном завершении работы (graceful shutdown)."""
         logger.info("Получен сигнал завершения работы...")
@@ -109,6 +125,7 @@ class BotController:
         """Запускает бота в бесконечном цикле с автоматическим переподключением."""
         self.parser.register_handlers()
         self._maintenance_task = asyncio.create_task(self._periodic_maintenance())
+        self._market_poll_task = asyncio.create_task(self._official_market_loop())
 
         while not self._stop_event.is_set():
             try:
@@ -145,9 +162,10 @@ class BotController:
 
     async def shutdown(self) -> None:
         """Корректно останавливает фоновые задачи, клиент Telegram и БД."""
-        if self._maintenance_task is not None and not self._maintenance_task.done():
-            self._maintenance_task.cancel()
-            await asyncio.gather(self._maintenance_task, return_exceptions=True)
+        for task in (self._maintenance_task, self._market_poll_task):
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
         if self.client.is_connected():
             await self.client.disconnect()

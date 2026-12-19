@@ -9,6 +9,7 @@ from typing import Awaitable, Callable, Iterable, Optional
 
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
+from telethon.tl.functions.payments import GetResaleStarGiftsRequest, GetStarGiftsRequest
 
 import config
 
@@ -55,7 +56,7 @@ class MarketParser:
 
     def register_handlers(self) -> None:
         """Регистрирует обработчик новых сообщений в отслеживаемых каналах."""
-        if self._handler_registered:
+        if self._handler_registered or not self.monitored_channels:
             return
 
         @self.client.on(events.NewMessage(chats=self.monitored_channels))
@@ -64,6 +65,85 @@ class MarketParser:
 
         self._handler_registered = True
         logger.info("Обработчик событий зарегистрирован для каналов: %s", self.monitored_channels)
+
+    async def poll_official_market(self) -> int:
+        """
+        Опрашивает официальный маркетплейс подарков Telegram (Stars) через MTProto API.
+        Возвращает количество обработанных предложений.
+        """
+        processed = 0
+        try:
+            gifts_resp = await self.client(GetStarGiftsRequest(hash=0))
+        except FloodWaitError as exc:
+            logger.warning("FloodWait при получении списка подарков: ожидание %d сек.", exc.seconds)
+            await asyncio.sleep(exc.seconds + 1)
+            return 0
+        except Exception:
+            logger.exception("Ошибка при запросе списка подарков GetStarGiftsRequest.")
+            return 0
+
+        gifts = getattr(gifts_resp, "gifts", []) or []
+        resale_gifts = [g for g in gifts if getattr(g, "resale_min_stars", None)]
+        logger.info("Опрос официального маркета: найдено %d коллекций на перепродаже.", len(resale_gifts))
+
+        for gift in resale_gifts:
+            gift_id = getattr(gift, "id", None)
+            if gift_id is None:
+                continue
+
+            await self._apply_rate_limit()
+            try:
+                resale_resp = await self.client(
+                    GetResaleStarGiftsRequest(
+                        gift_id=gift_id,
+                        offset="",
+                        limit=20,
+                        sort_by_price=True,
+                        stars_only=True,
+                    )
+                )
+            except FloodWaitError as exc:
+                logger.warning("FloodWait при опросе перепродажи (gift_id=%s): %d сек.", gift_id, exc.seconds)
+                await asyncio.sleep(exc.seconds + 1)
+                continue
+            except Exception:
+                logger.exception("Ошибка при запросе GetResaleStarGiftsRequest для gift_id=%s.", gift_id)
+                continue
+
+            for item in getattr(resale_resp, "gifts", []) or []:
+                price = self._extract_resell_stars(item)
+                if price is None or price <= 0:
+                    continue
+
+                title = getattr(item, "title", None) or f"Gift #{gift_id}"
+                slug = getattr(item, "slug", None)
+                num = getattr(item, "num", None)
+                offer_link = (
+                    f"https://t.me/nft/{slug}"
+                    if slug
+                    else f"tg://resolve?domain=gifts&gift_id={gift_id}&num={num or ''}"
+                )
+
+                offer = GiftOffer(
+                    gift_name=title,
+                    price=float(price),
+                    offer_link=offer_link,
+                    timestamp=datetime.now(timezone.utc),
+                )
+                await self.on_offer(offer)
+                processed += 1
+
+        return processed
+
+    @staticmethod
+    def _extract_resell_stars(item: object) -> Optional[float]:
+        """Извлекает цену в Stars из объекта StarGiftUnique (resell_amount)."""
+        amounts = getattr(item, "resell_amount", None) or []
+        for amt in amounts:
+            # StarsAmount имеет поле amount и не имеет currency (в отличие от StarsTonAmount)
+            if type(amt).__name__ == "StarsAmount" and getattr(amt, "amount", 0) > 0:
+                return float(amt.amount)
+        return None
 
     async def _apply_rate_limit(self) -> None:
         """Ограничивает частоту обработки для защиты от блокировок Telegram API."""
